@@ -1,0 +1,690 @@
+/*
+ * Copyright (c) 2012-2025 Red Hat, Inc.
+ * This program and the accompanying materials are made
+ * available under the terms of the Eclipse Public License 2.0
+ * which is available at https://www.eclipse.org/legal/epl-2.0/
+ *
+ * SPDX-License-Identifier: EPL-2.0
+ *
+ * Contributors:
+ *   Red Hat, Inc. - initial API and implementation
+ */
+package org.eclipse.che.workspace.infrastructure.kubernetes.devfile;
+
+import static io.fabric8.kubernetes.client.utils.Serialization.unmarshal;
+import static java.util.Arrays.asList;
+import static java.util.Collections.emptyMap;
+import static java.util.Collections.singletonList;
+import static java.util.Collections.singletonMap;
+import static org.eclipse.che.api.core.model.workspace.config.Command.MACHINE_NAME_ATTRIBUTE;
+import static org.eclipse.che.api.core.model.workspace.config.MachineConfig.DEVFILE_COMPONENT_ALIAS_ATTRIBUTE;
+import static org.eclipse.che.api.core.model.workspace.config.ServerConfig.REQUIRE_SUBDOMAIN;
+import static org.eclipse.che.api.workspace.server.devfile.Constants.COMPONENT_ALIAS_COMMAND_ATTRIBUTE;
+import static org.eclipse.che.api.workspace.server.devfile.Constants.KUBERNETES_COMPONENT_TYPE;
+import static org.eclipse.che.api.workspace.server.devfile.Constants.OPENSHIFT_COMPONENT_TYPE;
+import static org.eclipse.che.workspace.infrastructure.kubernetes.server.external.MultiHostExternalServiceExposureStrategy.MULTI_HOST_STRATEGY;
+import static org.eclipse.che.workspace.infrastructure.kubernetes.server.external.SingleHostExternalServiceExposureStrategy.SINGLE_HOST_STRATEGY;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertTrue;
+
+import com.google.common.collect.ImmutableMap;
+import io.fabric8.kubernetes.api.model.Container;
+import io.fabric8.kubernetes.api.model.HasMetadata;
+import io.fabric8.kubernetes.api.model.KubernetesList;
+import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PodBuilder;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.eclipse.che.api.core.ValidationException;
+import org.eclipse.che.api.core.model.workspace.config.MachineConfig;
+import org.eclipse.che.api.core.model.workspace.config.ServerConfig;
+import org.eclipse.che.api.workspace.server.devfile.FileContentProvider;
+import org.eclipse.che.api.workspace.server.devfile.URLFileContentProvider;
+import org.eclipse.che.api.workspace.server.devfile.exception.DevfileException;
+import org.eclipse.che.api.workspace.server.model.impl.CommandImpl;
+import org.eclipse.che.api.workspace.server.model.impl.MachineConfigImpl;
+import org.eclipse.che.api.workspace.server.model.impl.ServerConfigImpl;
+import org.eclipse.che.api.workspace.server.model.impl.WorkspaceConfigImpl;
+import org.eclipse.che.api.workspace.server.model.impl.devfile.ComponentImpl;
+import org.eclipse.che.api.workspace.server.model.impl.devfile.EndpointImpl;
+import org.eclipse.che.api.workspace.server.model.impl.devfile.EntrypointImpl;
+import org.eclipse.che.api.workspace.server.model.impl.devfile.EnvImpl;
+import org.eclipse.che.api.workspace.server.model.impl.devfile.VolumeImpl;
+import org.eclipse.che.api.workspace.server.spi.InfrastructureException;
+import org.eclipse.che.workspace.infrastructure.kubernetes.environment.KubernetesEnvironment;
+import org.eclipse.che.workspace.infrastructure.kubernetes.environment.KubernetesEnvironment.PodData;
+import org.eclipse.che.workspace.infrastructure.kubernetes.environment.KubernetesRecipeParser;
+import org.eclipse.che.workspace.infrastructure.kubernetes.util.EnvVars;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
+import org.mockito.Mock;
+import org.mockito.testng.MockitoTestNGListener;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.Listeners;
+import org.testng.annotations.Test;
+import org.testng.reporters.Files;
+
+/**
+ * @author Sergii Leshchenko
+ */
+@Listeners(MockitoTestNGListener.class)
+public class KubernetesComponentToWorkspaceApplierTest {
+
+  public static final String REFERENCE_FILENAME = "reference.yaml";
+  public static final String COMPONENT_NAME = "foo";
+
+  private WorkspaceConfigImpl workspaceConfig;
+
+  private KubernetesComponentToWorkspaceApplier applier;
+  @Mock private KubernetesRecipeParser k8sRecipeParser;
+  @Mock private KubernetesEnvironmentProvisioner k8sEnvProvisioner;
+  @Mock private EnvVars envVars;
+  @Mock private FileContentProvider contentProvider;
+
+  @Captor private ArgumentCaptor<List<HasMetadata>> objectsCaptor;
+
+  private Set<String> k8sBasedComponents;
+
+  @BeforeMethod
+  public void setUp() {
+    k8sBasedComponents = new HashSet<>();
+    k8sBasedComponents.add(KUBERNETES_COMPONENT_TYPE);
+    k8sBasedComponents.add("openshift"); // so that we can work with the petclinic.yaml
+    applier =
+        new KubernetesComponentToWorkspaceApplier(
+            k8sRecipeParser, k8sEnvProvisioner, envVars, MULTI_HOST_STRATEGY, k8sBasedComponents);
+
+    workspaceConfig = new WorkspaceConfigImpl();
+  }
+
+  @Test(
+      expectedExceptions = DevfileException.class,
+      expectedExceptionsMessageRegExp =
+          "Fetching content of file `reference.yaml` specified in `reference` field of component `foo` is not "
+              + "supported. Please provide its content in `referenceContent` field. Cause: fetch is not supported")
+  public void
+      shouldThrowExceptionWhenRecipeComponentIsPresentAndContentProviderDoesNotSupportFetching()
+          throws Exception {
+    // given
+    when(contentProvider.fetchContent(anyString()))
+        .thenThrow(new DevfileException("fetch is not supported"));
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+  }
+
+  @Test(
+      expectedExceptions = DevfileException.class,
+      expectedExceptionsMessageRegExp =
+          "Error occurred during parsing list from file "
+              + REFERENCE_FILENAME
+              + " for component '"
+              + COMPONENT_NAME
+              + "': .*")
+  public void shouldThrowExceptionWhenRecipeContentIsNotAValidYaml() throws Exception {
+    // given
+    doThrow(new ValidationException("non valid")).when(k8sRecipeParser).parse(anyString());
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    when(contentProvider.fetchContent(anyString())).thenReturn("some_non_yaml_content");
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+  }
+
+  @Test(
+      expectedExceptions = DevfileException.class,
+      expectedExceptionsMessageRegExp =
+          "Error during recipe content retrieval for component 'foo' with type 'kubernetes': fetch failed")
+  public void shouldThrowExceptionWhenExceptionHappensOnContentProvider() throws Exception {
+    // given
+    when(contentProvider.fetchContent(anyString())).thenThrow(new IOException("fetch failed"));
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+  }
+
+  @Test
+  public void shouldProvisionEnvironmentWithCorrectRecipeTypeAndContentFromK8SList()
+      throws Exception {
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    KubernetesList list = toK8SList(yamlRecipeContent);
+    verify(k8sEnvProvisioner)
+        .provision(
+            eq(workspaceConfig), eq(KubernetesEnvironment.TYPE), eq(list.getItems()), anyMap());
+  }
+
+  @Test
+  public void shouldUseReferenceContentAsRecipeIfPresent() throws Exception {
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setReferenceContent(yamlRecipeContent);
+    component.setAlias(COMPONENT_NAME);
+
+    applier.apply(workspaceConfig, component, new URLFileContentProvider(null, null));
+
+    KubernetesList list = toK8SList(yamlRecipeContent);
+
+    verify(k8sEnvProvisioner)
+        .provision(
+            eq(workspaceConfig), eq(KubernetesEnvironment.TYPE), eq(list.getItems()), anyMap());
+  }
+
+  @Test
+  public void shouldProvisionDevfileVolumesIfSpecifiedIntoMachineConfig() throws Exception {
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    List<HasMetadata> k8sList = toK8SList(yamlRecipeContent).getItems();
+    doReturn(k8sList).when(k8sRecipeParser).parse(anyString());
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setVolumes(asList(new VolumeImpl("foo", "/foo1"), new VolumeImpl("bar", "/bar1")));
+    ArgumentCaptor<Map<String, MachineConfigImpl>> mapCaptor = ArgumentCaptor.forClass(Map.class);
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    verify(k8sEnvProvisioner).provision(any(), any(), any(), mapCaptor.capture());
+    Map<String, MachineConfigImpl> configMaps = mapCaptor.getValue();
+
+    for (MachineConfig config : configMaps.values()) {
+      assertEquals(config.getVolumes().size(), 2);
+      assertTrue(
+          config.getVolumes().entrySet().stream()
+              .anyMatch(
+                  entry ->
+                      entry.getKey().equals("foo") && entry.getValue().getPath().equals("/foo1")));
+      assertTrue(
+          config.getVolumes().entrySet().stream()
+              .anyMatch(
+                  entry ->
+                      entry.getKey().equals("bar") && entry.getValue().getPath().equals("/bar1")));
+    }
+  }
+
+  @Test(
+      expectedExceptions = DevfileException.class,
+      expectedExceptionsMessageRegExp =
+          "Conflicting volume with same name \\('foo_volume'\\) but different path \\('/foo1'\\) found for component 'foo' and its container 'server'.")
+  public void shouldThrowExceptionWhenDevfileVolumeNameExists() throws Exception {
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    List<HasMetadata> k8sList = toK8SList(yamlRecipeContent).getItems();
+    doReturn(k8sList).when(k8sRecipeParser).parse(anyString());
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setVolumes(Collections.singletonList(new VolumeImpl("foo_volume", "/foo1")));
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+  }
+
+  @Test(
+      expectedExceptions = DevfileException.class,
+      expectedExceptionsMessageRegExp =
+          "Conflicting volume with same path \\('/foo/bar'\\) but different name \\('foo'\\) found for component 'foo' and its container 'server'.")
+  public void shouldThrowExceptionWhenDevfileVolumePathExists() throws Exception {
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    List<HasMetadata> k8sList = toK8SList(yamlRecipeContent).getItems();
+    doReturn(k8sList).when(k8sRecipeParser).parse(anyString());
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setVolumes(Collections.singletonList(new VolumeImpl("foo", "/foo/bar")));
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+  }
+
+  @Test
+  public void shouldProvisionEnvIntoK8SList() throws Exception {
+    // given
+    List<HasMetadata> k8sList = new ArrayList<>();
+    Pod pod1 =
+        new PodBuilder()
+            .withNewMetadata()
+            .withName("pod1")
+            .endMetadata()
+            .withNewSpec()
+            .endSpec()
+            .build();
+    Pod pod2 =
+        new PodBuilder()
+            .withNewMetadata()
+            .withName("pod2")
+            .endMetadata()
+            .withNewSpec()
+            .endSpec()
+            .build();
+    k8sList.add(pod1);
+    k8sList.add(pod2);
+    doReturn(k8sList).when(k8sRecipeParser).parse(anyString());
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    List<EnvImpl> envToApply = singletonList(new EnvImpl("TEST_ENV", "anyValue"));
+    component.setEnv(envToApply);
+    when(contentProvider.fetchContent(anyString())).thenReturn("content");
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    envVars.apply(new PodData(pod1), envToApply);
+    envVars.apply(new PodData(pod2), envToApply);
+  }
+
+  @Test
+  public void shouldProvisionMachinesMapWithComponentAttributePreSet() throws Exception {
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Map<String, MachineConfigImpl>> mapCaptor = ArgumentCaptor.forClass(Map.class);
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    List<HasMetadata> k8sList = toK8SList(yamlRecipeContent).getItems();
+    doReturn(k8sList).when(k8sRecipeParser).parse(anyString());
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setMountSources(true);
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    verify(k8sEnvProvisioner).provision(any(), any(), any(), mapCaptor.capture());
+    Map<String, MachineConfigImpl> machines = mapCaptor.getValue();
+    assertTrue(
+        machines.values().stream()
+            .allMatch(
+                config ->
+                    config
+                        .getAttributes()
+                        .get(DEVFILE_COMPONENT_ALIAS_ATTRIBUTE)
+                        .equals(component.getAlias())));
+  }
+
+  @Test
+  public void shouldFilterRecipeWithGivenSelectors() throws Exception {
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+
+    final Map<String, String> selector = singletonMap("app.kubernetes.io/component", "webapp");
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setSelector(selector);
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    verify(k8sEnvProvisioner)
+        .provision(
+            eq(workspaceConfig), eq(KubernetesEnvironment.TYPE), objectsCaptor.capture(), anyMap());
+    List<HasMetadata> resultItemsList = objectsCaptor.getValue();
+    assertEquals(resultItemsList.size(), 3);
+    assertEquals(1, resultItemsList.stream().filter(it -> "Pod".equals(it.getKind())).count());
+    assertEquals(1, resultItemsList.stream().filter(it -> "Service".equals(it.getKind())).count());
+    assertEquals(1, resultItemsList.stream().filter(it -> "Route".equals(it.getKind())).count());
+  }
+
+  @Test(dependsOnMethods = "shouldFilterRecipeWithGivenSelectors", enabled = false)
+  public void shouldSetMachineNameAttributeToCommandConfiguredInOpenShiftComponentWithOneContainer()
+      throws Exception {
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+
+    final Map<String, String> selector = singletonMap("app.kubernetes.io/component", "webapp");
+    ComponentImpl component = new ComponentImpl();
+    component.setType(OPENSHIFT_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setSelector(selector);
+    CommandImpl command = new CommandImpl();
+    command.getAttributes().put(COMPONENT_ALIAS_COMMAND_ATTRIBUTE, COMPONENT_NAME);
+    workspaceConfig.getCommands().add(command);
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    CommandImpl actualCommand = workspaceConfig.getCommands().get(0);
+    assertEquals(actualCommand.getAttributes().get(MACHINE_NAME_ATTRIBUTE), "petclinic/server");
+  }
+
+  @Test
+  public void
+      shouldNotSetMachineNameAttributeToCommandConfiguredInOpenShiftComponentWithMultipleContainers()
+          throws Exception {
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+
+    ComponentImpl component = new ComponentImpl();
+    component.setType(OPENSHIFT_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+
+    CommandImpl command = new CommandImpl();
+    command.getAttributes().put(COMPONENT_ALIAS_COMMAND_ATTRIBUTE, COMPONENT_NAME);
+    workspaceConfig.getCommands().add(command);
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    CommandImpl actualCommand = workspaceConfig.getCommands().get(0);
+    assertNull(actualCommand.getAttributes().get(MACHINE_NAME_ATTRIBUTE));
+  }
+
+  @Test
+  public void shouldChangeEntrypointsOnMatchingContainers() throws Exception {
+    // given
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+
+    List<String> command = asList("teh", "command");
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+
+    EntrypointImpl entrypoint = new EntrypointImpl();
+    entrypoint.setParentName("petclinic");
+    entrypoint.setCommand(command);
+    component.setEntrypoints(singletonList(entrypoint));
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    verify(k8sEnvProvisioner).provision(any(), any(), objectsCaptor.capture(), any());
+    List<HasMetadata> list = objectsCaptor.getValue();
+    for (HasMetadata o : list) {
+      if (o instanceof Pod) {
+        Pod p = (Pod) o;
+
+        // ignore pods that don't have containers
+        if (p.getSpec() == null) {
+          continue;
+        }
+
+        Container c = p.getSpec().getContainers().get(0);
+        if (o.getMetadata().getName().equals("petclinic")) {
+          assertEquals(c.getCommand(), command);
+        } else {
+          assertTrue(c.getCommand() == null || c.getCommand().isEmpty());
+        }
+      }
+    }
+  }
+
+  @Test
+  public void shouldProvisionEndpointsToAllMachines()
+      throws IOException, ValidationException, InfrastructureException, DevfileException {
+    // given
+    String endpointName = "petclinic-endpoint";
+    Integer endpointPort = 8081;
+
+    String yamlRecipeContent = getResource("devfile/petclinicPods.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setEndpoints(singletonList(new EndpointImpl(endpointName, endpointPort, emptyMap())));
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Map<String, MachineConfigImpl>> objectsCaptor =
+        ArgumentCaptor.forClass(Map.class);
+    verify(k8sEnvProvisioner).provision(any(), any(), any(), objectsCaptor.capture());
+    Map<String, MachineConfigImpl> configs = objectsCaptor.getValue();
+    assertEquals(configs.size(), 3);
+    configs
+        .values()
+        .forEach(
+            machineConfig -> {
+              Map<String, ServerConfigImpl> serverConfigs = machineConfig.getServers();
+              assertEquals(serverConfigs.size(), 1);
+              assertTrue(serverConfigs.containsKey(endpointName));
+              assertEquals(serverConfigs.get(endpointName).getPort(), endpointPort.toString());
+              assertNull(serverConfigs.get(endpointName).getPath());
+            });
+  }
+
+  @Test
+  public void shouldProvisionEndpointWithAttributes()
+      throws IOException, ValidationException, InfrastructureException, DevfileException {
+    // given
+    String endpointName = "petclinic-endpoint";
+    Integer endpointPort = 8081;
+    String endpointProtocol = "tcp";
+    String endpointPath = "path";
+    String endpointPublic = "false";
+    String endpointSecure = "false";
+
+    String yamlRecipeContent = getResource("devfile/petclinicPods.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setEndpoints(
+        singletonList(
+            new EndpointImpl(
+                endpointName,
+                endpointPort,
+                ImmutableMap.of(
+                    "protocol",
+                    endpointProtocol,
+                    "path",
+                    endpointPath,
+                    "public",
+                    endpointPublic,
+                    "secure",
+                    endpointSecure))));
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Map<String, MachineConfigImpl>> objectsCaptor =
+        ArgumentCaptor.forClass(Map.class);
+    verify(k8sEnvProvisioner).provision(any(), any(), any(), objectsCaptor.capture());
+    Map<String, MachineConfigImpl> configs = objectsCaptor.getValue();
+    assertEquals(configs.size(), 3);
+    configs
+        .values()
+        .forEach(
+            machineConfig -> {
+              Map<String, ServerConfigImpl> serverConfigs = machineConfig.getServers();
+              assertEquals(serverConfigs.size(), 1);
+              assertTrue(serverConfigs.containsKey(endpointName));
+              assertEquals(serverConfigs.get(endpointName).getPort(), endpointPort.toString());
+              assertEquals(serverConfigs.get(endpointName).getPath(), endpointPath);
+              assertEquals(serverConfigs.get(endpointName).getProtocol(), endpointProtocol);
+              assertEquals(
+                  serverConfigs.get(endpointName).getAttributes().get(REQUIRE_SUBDOMAIN), "true");
+              assertEquals(
+                  serverConfigs.get(endpointName).isSecure(), Boolean.parseBoolean(endpointSecure));
+              assertEquals(
+                  serverConfigs.get(endpointName).isInternal(),
+                  !Boolean.parseBoolean(endpointPublic));
+            });
+  }
+
+  @Test
+  public void serverCantHaveRequireSubdomainWhenSinglehostDevfileExpose()
+      throws DevfileException, IOException, ValidationException, InfrastructureException {
+    applier =
+        new KubernetesComponentToWorkspaceApplier(
+            k8sRecipeParser,
+            k8sEnvProvisioner,
+            envVars,
+            "Always",
+            SINGLE_HOST_STRATEGY,
+            k8sBasedComponents);
+
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+
+    // given
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setEndpoints(
+        Arrays.asList(
+            new EndpointImpl("e1", 1111, emptyMap()), new EndpointImpl("e2", 2222, emptyMap())));
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Map<String, MachineConfigImpl>> objectsCaptor =
+        ArgumentCaptor.forClass(Map.class);
+    verify(k8sEnvProvisioner).provision(any(), any(), any(), objectsCaptor.capture());
+    Map<String, MachineConfigImpl> machineConfigs = objectsCaptor.getValue();
+    assertEquals(machineConfigs.size(), 4);
+    machineConfigs
+        .values()
+        .forEach(
+            machineConfig -> {
+              assertEquals(machineConfig.getServers().size(), 2);
+              assertFalse(
+                  ServerConfig.isRequireSubdomain(
+                      machineConfig.getServers().get("e1").getAttributes()));
+              assertFalse(
+                  ServerConfig.isRequireSubdomain(
+                      machineConfig.getServers().get("e2").getAttributes()));
+            });
+  }
+
+  @Test
+  public void serverMustHaveRequireSubdomainWhenNonSinglehostDevfileExpose()
+      throws DevfileException, IOException, ValidationException, InfrastructureException {
+    applier =
+        new KubernetesComponentToWorkspaceApplier(
+            k8sRecipeParser,
+            k8sEnvProvisioner,
+            envVars,
+            "Always",
+            MULTI_HOST_STRATEGY,
+            k8sBasedComponents);
+
+    String yamlRecipeContent = getResource("devfile/petclinic.yaml");
+    when(contentProvider.fetchContent(anyString())).thenReturn(yamlRecipeContent);
+    doReturn(toK8SList(yamlRecipeContent).getItems()).when(k8sRecipeParser).parse(anyString());
+
+    // given
+    ComponentImpl component = new ComponentImpl();
+    component.setType(KUBERNETES_COMPONENT_TYPE);
+    component.setReference(REFERENCE_FILENAME);
+    component.setAlias(COMPONENT_NAME);
+    component.setEndpoints(
+        Arrays.asList(
+            new EndpointImpl("e1", 1111, emptyMap()), new EndpointImpl("e2", 2222, emptyMap())));
+
+    // when
+    applier.apply(workspaceConfig, component, contentProvider);
+
+    // then
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Map<String, MachineConfigImpl>> objectsCaptor =
+        ArgumentCaptor.forClass(Map.class);
+    verify(k8sEnvProvisioner).provision(any(), any(), any(), objectsCaptor.capture());
+    Map<String, MachineConfigImpl> machineConfigs = objectsCaptor.getValue();
+    assertEquals(machineConfigs.size(), 4);
+    machineConfigs
+        .values()
+        .forEach(
+            machineConfig -> {
+              assertEquals(machineConfig.getServers().size(), 2);
+              assertTrue(
+                  ServerConfig.isRequireSubdomain(
+                      machineConfig.getServers().get("e1").getAttributes()));
+              assertTrue(
+                  ServerConfig.isRequireSubdomain(
+                      machineConfig.getServers().get("e2").getAttributes()));
+            });
+  }
+
+  private KubernetesList toK8SList(String content) {
+    return unmarshal(content, KubernetesList.class);
+  }
+
+  private String getResource(String resourceName) throws IOException {
+    return Files.readFile(getClass().getClassLoader().getResourceAsStream(resourceName));
+  }
+}
